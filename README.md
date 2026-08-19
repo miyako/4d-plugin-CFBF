@@ -5,27 +5,66 @@
 
 # 4d-plugin-CFBF
 
-Parse [Compound File Binary Format](https://en.wikipedia.org/wiki/Compound_File_Binary_Format) file using [libgsf](https://github.com/GNOME/libgsf).
+CFBF parses a [Compound File Binary Format](https://en.wikipedia.org/wiki/Compound_File_Binary_Format) (OLE compound file) — the structured binary container used by classic Microsoft formats such as `.xls`, `.doc`, and `.msg` — using [libgsf](https://github.com/GNOME/libgsf). It walks the file's internal storage/stream tree and gives it back to you as a `TEXT` (JSON) description plus an `ARRAY BLOB` holding every stream's raw bytes.
 
-## About
+| Command | Returns | Purpose |
+|---|---|---|
+| [`CFBF PARSE DATA`](#cfbf-parse-data) | — | Parses a CFBF/OLE BLOB into a JSON storage tree and a parallel array of raw stream BLOBs. |
 
-CFBF is the structured binary file format used by classic Microsoft applications. XLS, DOC, MSG are all CFBF files.
+**Platforms:** macOS (Intel & Apple Silicon), Windows 64-bit. (Source is gated on `VERSIONMAC`/`VERSIONWIN` only — 4D has no Linux runtime, so this is complete platform coverage, not a gap.)
 
-## Syntax
+---
 
+## Requirements & platform notes
+
+- The plugin exposes a single command with **three mandatory parameters and no optional form** — the source reads/writes all three unconditionally on every call.
+- **Failures are reported inside the returned JSON, not as a 4D method error.** If `data` isn't a valid CFBF/OLE stream, the command still returns normally: `json` will contain `{"error": "..."}` and `bytes` will be an empty array. Your method won't see a 4D error or an interrupted call — check for the `error` key yourself.
+- Declared `threadSafe: true` in the manifest — safe to call from any 4D process, including preemptive processes.
+
+---
+
+## CFBF PARSE DATA
+
+### Syntax
+
+```4d
+CFBF PARSE DATA ( data ; json ; bytes )
 ```
-CFBF PARSE DATA (data;json;bytes)
-```
 
-Parameter|Type|Description
-------------|------------|----
-data|BLOB|
-json|TEXT|
-bytes|ARRAY BLOB|
+| Parameter | Type | Description |
+|---|---|---|
+| `data` | BLOB | Mandatory. Raw bytes of a CFBF/OLE compound file. If empty/null, the command returns without touching `json` or `bytes` — clear or check them yourself beforehand rather than relying on them being reset. |
+| `json` | TEXT | Mandatory, by reference. Receives the JSON-formatted storage tree (see below). |
+| `bytes` | ARRAY BLOB | Mandatory, by reference. Must already be declared (e.g. `ARRAY BLOB($bytes;0)`) before the call. Receives one BLOB element per leaf stream discovered, in discovery order. |
+| Result | — | No return value — this command has no return-type token in its declared syntax. All output comes back through `json` and `bytes`. |
 
-### Examples
+### Description
 
-```
+`CFBF PARSE DATA` recursively walks the compound file's directory structure. Every entry — called a **storage** — is either:
+
+- a **node**: has its own nested `storages` array (like a folder), or
+- a **leaf**: has `data`, the 1-based index of its raw bytes inside the `bytes` array.
+
+Each storage object has this shape:
+
+| Property | Type | Description |
+|---|---|---|
+| `name` | string | The storage/stream name as stored in the CFBF file. |
+| `size` | integer | Byte size of the stream. `0` for a node (directory) storage. |
+| `local_date` / `local_time` | string / integer | Modification timestamp in local time, if the entry has one. `local_time` is milliseconds since midnight. |
+| `utc_date` / `utc_time` | string / integer | Same timestamp in UTC. |
+| `storages` | array | Present on node entries only — nested storage objects. |
+| `data` | integer | Present on leaf entries only — 1-based index into `bytes`. **`0` means no bytes were stored for this leaf** (a genuinely zero-length stream, or — see the note below — a stream skipped for exceeding a safety limit); 4D arrays are 1-based, so `0` is never a real element. |
+
+Some storages carry a timestamp and their own `storages`/leaf data (they're both a node *and* have modtime fields) — the shape above isn't strictly node-or-leaf, it's "has `storages`" vs. "has `data`"; check for whichever key is present rather than assuming one implies the absence of the other.
+
+**Note on this reviewed build specifically:** as part of a recent code-review pass on this plugin's source, two safety limits were added that weren't present before: a single stream larger than 1GB is now skipped (its node gets an `error` key instead of `data`) rather than attempting a potentially huge allocation, and storage nesting deeper than 32 levels is capped the same way (only that subtree is affected; parsing continues elsewhere in the tree). These behaviors are true of the *fixed* source once it's rebuilt — they may not be present in whatever compiled binary you currently have installed. Neither condition raises a 4D error; both are visible only via an `error` key on the specific affected node.
+
+### Example
+
+From the plugin's own README:
+
+```4d
 $path:=System folder(Desktop)+"sample.msg"
 
 C_BLOB($data)
@@ -37,688 +76,105 @@ ARRAY BLOB($bytes;0)
 CFBF PARSE DATA ($data;$json;$bytes)
 ```
 
-#### Structure of parsed object
+Checking for a parse-level failure before doing anything else with the result:
 
-``storages[]``  
-  ``.name``  
-  ``.size``  
-  ``.local_date`` 
-  ``.local_time``  
-  ``.utc_date``   
-  ``.utc_time``  
-  ``.storages[]`` or ``.data``  
-  
-  
-The root object has one property, ``storages``, which is an array of ``storage`` objects.  
+```4d
+C_BLOB($data)
+DOCUMENT TO BLOB(Select document(""); $data)
 
-A ``storage`` object is a leaf or node.  
+C_TEXT($json)
+ARRAY BLOB($bytes;0)
 
-A leaf storage has ``data`` with ``size`` (but the size can be ``0``)
+CFBF PARSE DATA ($data;$json;$bytes)
 
-A node storage is like a directory. It has an array of ``storage`` objects and no ``data``.  
+C_OBJECT($result)
+JSON Parse($json;$result)
 
-``data`` indicates the element number inside the BLOB array ``bytes``.
-
-#### Example of a parsed MSG file
-
+If ($result.error#Null)
+	ALERT("CFBF parse failed: "+String($result.error))
+Else
+	 // walk $result.storages — see the worked example below
+End if 
 ```
-{
-	"storages" : [
-		{
-			"local_time" : 63523000,
-			"local_date" : "2018-05-26T17:38:43+0900",
-			"utc_time" : 31123000,
-			"utc_date" : "2018-05-26T08:38:43Z",
-			"name" : "__nameid_version1.0",
-			"size" : 0,
-			"storages" : [
-				{
-					"name" : "__substg1.0_00020102",
-					"size" : 128,
-					"data" : 1
-				},
-				{
-					"name" : "__substg1.0_00030102",
-					"size" : 160,
-					"data" : 2
-				},
-				{
-					"name" : "__substg1.0_00040102",
-					"size" : 776,
-					"data" : 3
-				},
-				{
-					"name" : "__substg1.0_10020102",
-					"size" : 8,
-					"data" : 4
-				},
-				{
-					"name" : "__substg1.0_10040102",
-					"size" : 8,
-					"data" : 5
-				},
-				{
-					"name" : "__substg1.0_10070102",
-					"size" : 8,
-					"data" : 6
-				},
-				{
-					"name" : "__substg1.0_10080102",
-					"size" : 16,
-					"data" : 7
-				},
-				{
-					"name" : "__substg1.0_10090102",
-					"size" : 8,
-					"data" : 8
-				},
-				{
-					"name" : "__substg1.0_100D0102",
-					"size" : 16,
-					"data" : 9
-				},
-				{
-					"name" : "__substg1.0_100E0102",
-					"size" : 8,
-					"data" : 10
-				},
-				{
-					"name" : "__substg1.0_10100102",
-					"size" : 8,
-					"data" : 11
-				},
-				{
-					"name" : "__substg1.0_10110102",
-					"size" : 8,
-					"data" : 12
-				},
-				{
-					"name" : "__substg1.0_10160102",
-					"size" : 16,
-					"data" : 13
-				},
-				{
-					"name" : "__substg1.0_10170102",
-					"size" : 8,
-					"data" : 14
-				},
-				{
-					"name" : "__substg1.0_10180102",
-					"size" : 8,
-					"data" : 15
-				},
-				{
-					"name" : "__substg1.0_10190102",
-					"size" : 8,
-					"data" : 16
-				},
-				{
-					"name" : "__substg1.0_101B0102",
-					"size" : 24,
-					"data" : 17
-				},
-				{
-					"name" : "__substg1.0_101C0102",
-					"size" : 8,
-					"data" : 18
-				}
-			]
-		},
-		{
-			"name" : "__substg1.0_001A001F",
-			"size" : 16,
-			"data" : 19
-		},
-		{
-			"name" : "__substg1.0_0037001F",
-			"size" : 24,
-			"data" : 20
-		},
-		{
-			"name" : "__substg1.0_003B0102",
-			"size" : 132,
-			"data" : 21
-		},
-		{
-			"name" : "__substg1.0_003D001F",
-			"size" : 0,
-			"data" : 0
-		},
-		{
-			"name" : "__substg1.0_003F0102",
-			"size" : 157,
-			"data" : 22
-		},
-		{
-			"name" : "__substg1.0_0040001F",
-			"size" : 28,
-			"data" : 23
-		},
-		{
-			"name" : "__substg1.0_00410102",
-			"size" : 157,
-			"data" : 24
-		},
-		{
-			"name" : "__substg1.0_0042001F",
-			"size" : 28,
-			"data" : 25
-		},
-		{
-			"name" : "__substg1.0_00430102",
-			"size" : 157,
-			"data" : 26
-		},
-		{
-			"name" : "__substg1.0_0044001F",
-			"size" : 28,
-			"data" : 27
-		},
-		{
-			"name" : "__substg1.0_004C0102",
-			"size" : 157,
-			"data" : 28
-		},
-		{
-			"name" : "__substg1.0_004D001F",
-			"size" : 28,
-			"data" : 29
-		},
-		{
-			"name" : "__substg1.0_00510102",
-			"size" : 132,
-			"data" : 30
-		},
-		{
-			"name" : "__substg1.0_00520102",
-			"size" : 132,
-			"data" : 31
-		},
-		{
-			"name" : "__substg1.0_0064001F",
-			"size" : 4,
-			"data" : 32
-		},
-		{
-			"name" : "__substg1.0_0065001F",
-			"size" : 256,
-			"data" : 33
-		},
-		{
-			"name" : "__substg1.0_0070001F",
-			"size" : 24,
-			"data" : 34
-		},
-		{
-			"name" : "__substg1.0_00710102",
-			"size" : 22,
-			"data" : 35
-		},
-		{
-			"name" : "__substg1.0_0075001F",
-			"size" : 4,
-			"data" : 36
-		},
-		{
-			"name" : "__substg1.0_0076001F",
-			"size" : 256,
-			"data" : 37
-		},
-		{
-			"name" : "__substg1.0_0077001F",
-			"size" : 4,
-			"data" : 38
-		},
-		{
-			"name" : "__substg1.0_0078001F",
-			"size" : 256,
-			"data" : 39
-		},
-		{
-			"name" : "__substg1.0_0079001F",
-			"size" : 4,
-			"data" : 40
-		},
-		{
-			"name" : "__substg1.0_007A001F",
-			"size" : 256,
-			"data" : 41
-		},
-		{
-			"name" : "__substg1.0_007D001F",
-			"size" : 3720,
-			"data" : 42
-		},
-		{
-			"name" : "__substg1.0_007F0102",
-			"size" : 46,
-			"data" : 43
-		},
-		{
-			"name" : "__substg1.0_0C190102",
-			"size" : 157,
-			"data" : 44
-		},
-		{
-			"name" : "__substg1.0_0C1A001F",
-			"size" : 28,
-			"data" : 45
-		},
-		{
-			"name" : "__substg1.0_0C1D0102",
-			"size" : 132,
-			"data" : 46
-		},
-		{
-			"name" : "__substg1.0_0C1E001F",
-			"size" : 4,
-			"data" : 47
-		},
-		{
-			"name" : "__substg1.0_0C1F001F",
-			"size" : 256,
-			"data" : 48
-		},
-		{
-			"name" : "__substg1.0_0E02001F",
-			"size" : 0,
-			"data" : 0
-		},
-		{
-			"name" : "__substg1.0_0E03001F",
-			"size" : 0,
-			"data" : 0
-		},
-		{
-			"name" : "__substg1.0_0E04001F",
-			"size" : 30,
-			"data" : 49
-		},
-		{
-			"name" : "__substg1.0_0E05001F",
-			"size" : 10,
-			"data" : 50
-		},
-		{
-			"name" : "__substg1.0_0E1D001F",
-			"size" : 24,
-			"data" : 51
-		},
-		{
-			"name" : "__substg1.0_0E460102",
-			"size" : 16,
-			"data" : 52
-		},
-		{
-			"name" : "__substg1.0_0E480102",
-			"size" : 16,
-			"data" : 53
-		},
-		{
-			"name" : "__substg1.0_0E4C0102",
-			"size" : 16,
-			"data" : 54
-		},
-		{
-			"name" : "__substg1.0_0E4D0102",
-			"size" : 28,
-			"data" : 55
-		},
-		{
-			"name" : "__substg1.0_0E4E0102",
-			"size" : 28,
-			"data" : 56
-		},
-		{
-			"name" : "__substg1.0_0E530102",
-			"size" : 28,
-			"data" : 57
-		},
-		{
-			"name" : "__substg1.0_0E550102",
-			"size" : 28,
-			"data" : 58
-		},
-		{
-			"name" : "__substg1.0_0E580102",
-			"size" : 28,
-			"data" : 59
-		},
-		{
-			"name" : "__substg1.0_0E590102",
-			"size" : 28,
-			"data" : 60
-		},
-		{
-			"name" : "__substg1.0_0F030102",
-			"size" : 16,
-			"data" : 61
-		},
-		{
-			"name" : "__substg1.0_1000001F",
-			"size" : 30,
-			"data" : 62
-		},
-		{
-			"name" : "__substg1.0_10090102",
-			"size" : 730,
-			"data" : 63
-		},
-		{
-			"name" : "__substg1.0_1015001F",
-			"size" : 78,
-			"data" : 64
-		},
-		{
-			"name" : "__substg1.0_1035001F",
-			"size" : 90,
-			"data" : 65
-		},
-		{
-			"name" : "__substg1.0_300B0102",
-			"size" : 16,
-			"data" : 66
-		},
-		{
-			"name" : "__substg1.0_30140102",
-			"size" : 12,
-			"data" : 67
-		},
-		{
-			"name" : "__substg1.0_3FFA001F",
-			"size" : 28,
-			"data" : 68
-		},
-		{
-			"name" : "__substg1.0_3FFB0102",
-			"size" : 157,
-			"data" : 69
-		},
-		{
-			"name" : "__substg1.0_4022001F",
-			"size" : 4,
-			"data" : 70
-		},
-		{
-			"name" : "__substg1.0_4023001F",
-			"size" : 256,
-			"data" : 71
-		},
-		{
-			"name" : "__substg1.0_4024001F",
-			"size" : 4,
-			"data" : 72
-		},
-		{
-			"name" : "__substg1.0_4025001F",
-			"size" : 256,
-			"data" : 73
-		},
-		{
-			"name" : "__substg1.0_4030001F",
-			"size" : 28,
-			"data" : 74
-		},
-		{
-			"name" : "__substg1.0_4031001F",
-			"size" : 28,
-			"data" : 75
-		},
-		{
-			"name" : "__substg1.0_4034001F",
-			"size" : 88,
-			"data" : 76
-		},
-		{
-			"name" : "__substg1.0_4035001F",
-			"size" : 88,
-			"data" : 77
-		},
-		{
-			"name" : "__substg1.0_4038001F",
-			"size" : 28,
-			"data" : 78
-		},
-		{
-			"name" : "__substg1.0_4039001F",
-			"size" : 28,
-			"data" : 79
-		},
-		{
-			"name" : "__substg1.0_405E001F",
-			"size" : 28,
-			"data" : 80
-		},
-		{
-			"name" : "__substg1.0_4060001F",
-			"size" : 28,
-			"data" : 81
-		},
-		{
-			"name" : "__substg1.0_5D01001F",
-			"size" : 42,
-			"data" : 82
-		},
-		{
-			"name" : "__substg1.0_5D02001F",
-			"size" : 42,
-			"data" : 83
-		},
-		{
-			"name" : "__substg1.0_5FE5001F",
-			"size" : 2,
-			"data" : 84
-		},
-		{
-			"name" : "__substg1.0_65E20102",
-			"size" : 22,
-			"data" : 85
-		},
-		{
-			"name" : "__substg1.0_65E30102",
-			"size" : 23,
-			"data" : 86
-		},
-		{
-			"name" : "__substg1.0_8005001F",
-			"size" : 16,
-			"data" : 87
-		},
-		{
-			"name" : "__substg1.0_80060048",
-			"size" : 16,
-			"data" : 88
-		},
-		{
-			"name" : "__substg1.0_8007001F",
-			"size" : 294,
-			"data" : 89
-		},
-		{
-			"name" : "__substg1.0_8008001F",
-			"size" : 34,
-			"data" : 90
-		},
-		{
-			"name" : "__substg1.0_800C001F",
-			"size" : 4,
-			"data" : 91
-		},
-		{
-			"name" : "__substg1.0_800D001F",
-			"size" : 38,
-			"data" : 92
-		},
-		{
-			"name" : "__substg1.0_800E001F",
-			"size" : 156,
-			"data" : 93
-		},
-		{
-			"name" : "__substg1.0_8011001F",
-			"size" : 4,
-			"data" : 94
-		},
-		{
-			"name" : "__substg1.0_8012001F",
-			"size" : 42,
-			"data" : 95
-		},
-		{
-			"name" : "__substg1.0_8013001F",
-			"size" : 274,
-			"data" : 96
-		},
-		{
-			"name" : "__properties_version1.0",
-			"size" : 1984,
-			"data" : 97
-		},
-		{
-			"local_time" : 63523000,
-			"local_date" : "2018-05-26T17:38:43+0900",
-			"utc_time" : 31123000,
-			"utc_date" : "2018-05-26T08:38:43Z",
-			"name" : "__recip_version1.0_#00000000",
-			"size" : 0,
-			"storages" : [
-				{
-					"name" : "__substg1.0_0C240102",
-					"size" : 28,
-					"data" : 98
-				},
-				{
-					"name" : "__substg1.0_0C250102",
-					"size" : 16,
-					"data" : 99
-				},
-				{
-					"name" : "__substg1.0_0FF60102",
-					"size" : 4,
-					"data" : 100
-				},
-				{
-					"name" : "__substg1.0_0FF90102",
-					"size" : 157,
-					"data" : 101
-				},
-				{
-					"name" : "__substg1.0_0FFF0102",
-					"size" : 157,
-					"data" : 102
-				},
-				{
-					"name" : "__substg1.0_3001001F",
-					"size" : 28,
-					"data" : 103
-				},
-				{
-					"name" : "__substg1.0_3002001F",
-					"size" : 4,
-					"data" : 104
-				},
-				{
-					"name" : "__substg1.0_3003001F",
-					"size" : 256,
-					"data" : 105
-				},
-				{
-					"name" : "__substg1.0_300B0102",
-					"size" : 132,
-					"data" : 106
-				},
-				{
-					"name" : "__substg1.0_39FE001F",
-					"size" : 42,
-					"data" : 107
-				},
-				{
-					"name" : "__substg1.0_3A20001F",
-					"size" : 28,
-					"data" : 108
-				},
-				{
-					"name" : "__substg1.0_5FE5001F",
-					"size" : 2,
-					"data" : 109
-				},
-				{
-					"name" : "__substg1.0_5FF70102",
-					"size" : 157,
-					"data" : 110
-				},
-				{
-					"name" : "__properties_version1.0",
-					"size" : 344,
-					"data" : 111
-				}
-			]
-		},
-		{
-			"local_time" : 63523000,
-			"local_date" : "2018-05-26T17:38:43+0900",
-			"utc_time" : 31123000,
-			"utc_date" : "2018-05-26T08:38:43Z",
-			"name" : "__attach_version1.0_#00000000",
-			"size" : 0,
-			"storages" : [
-				{
-					"name" : "__substg1.0_0FF90102",
-					"size" : 4,
-					"data" : 112
-				},
-				{
-					"name" : "__substg1.0_3001001F",
-					"size" : 42,
-					"data" : 113
-				},
-				{
-					"name" : "__substg1.0_37010102",
-					"size" : 25018,
-					"data" : 114
-				},
-				{
-					"name" : "__substg1.0_3703001F",
-					"size" : 10,
-					"data" : 115
-				},
-				{
-					"name" : "__substg1.0_3704001F",
-					"size" : 24,
-					"data" : 116
-				},
-				{
-					"name" : "__substg1.0_3707001F",
-					"size" : 42,
-					"data" : 117
-				},
-				{
-					"name" : "__substg1.0_370E001F",
-					"size" : 20,
-					"data" : 118
-				},
-				{
-					"name" : "__substg1.0_3712001F",
-					"size" : 72,
-					"data" : 119
-				},
-				{
-					"name" : "__substg1.0_371D0102",
-					"size" : 16,
-					"data" : 120
-				},
-				{
-					"name" : "__substg1.0_3A0C001F",
-					"size" : 8,
-					"data" : 121
-				},
-				{
-					"name" : "__properties_version1.0",
-					"size" : 392,
-					"data" : 122
-				}
-			]
-		}
-	]
-}
+
+---
+
+## Worked example — recursively walking the storage tree
+
+The plugin's own result shape is a tree (nodes hold `storages`, leaves hold `data`), so any real use of it needs a recursive project method rather than a single flat loop. This isn't a plugin command — it's example glue code you'd write and keep in your own project.
+
+**`CFBF_Walk_Storages ( storages ; bytes ; depth )`** — recurses over a `storages` collection, printing each entry's path and, for leaves, its byte size from the actual BLOB.
+
+```4d
+ //  Project method: CFBF_Walk_Storages
+ //  Recursively lists every entry in a "storages" collection returned by CFBF PARSE DATA.
+ //  $1 : Collection  - a "storages" array (or sub-array) from the parsed JSON
+ //  $2 : Array BLOB  - the "bytes" array returned by CFBF PARSE DATA
+ //  $3 : Longint     - current nesting depth, pass 0 on the initial call
+
+C_COLLECTION($storages)
+C_LONGINT($depth)
+C_OBJECT($entry)
+C_LONGINT($i)
+
+$storages:=$1
+$depth:=$3
+
+For ($i;0;$storages.length-1)
+	$entry:=$storages[$i]
+	
+	Case of 
+		: ($entry.storages#Null)  // node: has nested storages
+			ALERT(Repeat string("  ";$depth)+$entry.name+" (folder)")
+			CFBF_Walk_Storages($entry.storages;$2;$depth+1)
+			
+		: ($entry.data#Null) & ($entry.data>0)  // leaf with real data
+			ALERT(Repeat string("  ";$depth)+$entry.name+" — "+String(BLOB size($2{$entry.data}))+" bytes")
+			
+		Else  // leaf with data:0 — zero-length, or skipped (check $entry.error)
+			ALERT(Repeat string("  ";$depth)+$entry.name+" — no data"+(Choose real($entry.error=Null;"";": "+String($entry.error))))
+			
+	End case 
+End for 
+```
+
+Chained with the earlier example:
+
+```4d
+CFBF_Walk_Storages($result.storages;$bytes;0)
+```
+
+*(This example relies on standard 4D object/collection dot-notation and `Choose real`; the exact null-handling behavior of dot-notation on a missing property can vary slightly between 4D versions — confirm against your Language Reference if you're on an older release.)*
+
+---
+
+## Error handling & troubleshooting
+
+- **A failed parse is not a 4D error.** An invalid or non-CFBF `data` BLOB produces a normal return with `json` containing `{"error": "..."}` and an empty `bytes` array — check for the `error` key rather than relying on `ON ERR CALL` or a method interrupt.
+- **An empty/null `data` parameter is a silent no-op.** `json` and `bytes` are left untouched, not reset to empty — initialize them yourself before the call if you need a known baseline.
+- **`"data": 0` means "no bytes," not "the first element."** 4D arrays are 1-based, so a real stream is always at index 1 or higher.
+- **(Once this reviewed source is rebuilt) very large single streams and very deeply nested storages are now bounded, not unbounded.** A stream over 1GB, or nesting past 32 levels, surfaces as an `error` key on that specific node instead of risking a large allocation or a stack overflow on a malformed/malicious file. This is a change from the previously-reviewed source — it applies once the fixed code is compiled and installed, not necessarily to a binary you already have.
+- **(Windows-specific, internal)** the plugin's native code intentionally leaks a small per-timestamp allocation on Windows (documented in its own source as a workaround for a heap-corruption issue when freeing it). This doesn't affect `json`/`bytes` correctness and isn't visible from 4D — worth knowing only if you're profiling the plugin's native memory behavior over a very long-running process parsing many files.
+- **Thread safety:** the command is declared `threadSafe`, so it's safe to call from preemptive processes without your own locking.
+
+---
+
+## Quick reference
+
+```4d
+C_BLOB($data)
+DOCUMENT TO BLOB($path;$data)
+
+C_TEXT($json)
+ARRAY BLOB($bytes;0)
+CFBF PARSE DATA ($data;$json;$bytes)
+
+C_OBJECT($result)
+JSON Parse($json;$result)
+
+If ($result.error=Null)
+	CFBF_Walk_Storages($result.storages;$bytes;0)
+Else
+	ALERT(String($result.error))
+End if 
 ```

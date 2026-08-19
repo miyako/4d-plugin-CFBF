@@ -47,7 +47,16 @@ void addElement(Json::Value& json_element, GsfInput *input, PA_Variable *Param3)
 
 	size_t size = gsf_input_size(input);
 
-	if (size)
+	/* size is derived from parsing the caller-supplied (potentially
+	 * malicious) blob, not from a trusted source. A corrupted/crafted
+	 * CFBF stream could report a bogus, very large size; sizing a
+	 * std::vector directly off it is an unbounded-allocation DoS/freeze
+	 * vector. Cap it at a generous but bounded limit before allocating. */
+#define CFBF_MAX_STREAM_SIZE ((size_t)1024 * 1024 * 1024) /* 1 GB */
+
+	bool sizeTooLarge = (size > CFBF_MAX_STREAM_SIZE);
+
+	if (size && !sizeTooLarge)
 	{
 		std::vector<guint8> buf(size);
 		guint8 const *p = gsf_input_read(input, size, &buf[0]);
@@ -66,10 +75,27 @@ void addElement(Json::Value& json_element, GsfInput *input, PA_Variable *Param3)
 	json_element["name"] = name;
 	json_element["size"] = (int)size;
 	json_element["data"] = (int)i;
+	if (sizeTooLarge)
+	{
+		json_element["error"] = "stream size exceeds safety limit, data omitted";
+	}
 }
 
-void getRoot(Json::Value& json_element, GsfInfile *root, PA_Variable *Param3)
+/* Cap on recursive storage nesting depth. CFBF/OLE is a hierarchical
+ * container format; a maliciously crafted file could nest storages
+ * arbitrarily deep and exhaust the stack. 32 levels is far beyond any
+ * legitimate CFBF document (Office formats nest at most a handful of
+ * levels) while still comfortably safe on any platform's stack size. */
+#define CFBF_MAX_STORAGE_DEPTH 32
+
+void getRoot(Json::Value& json_element, GsfInfile *root, PA_Variable *Param3, int depth)
 {
+	if (depth > CFBF_MAX_STORAGE_DEPTH)
+	{
+		json_element["error"] = "storage nesting too deep, aborted";
+		return;
+	}
+
 	int countChildren = gsf_infile_num_children(root);
 
 	Json::Value children = Json::Value(Json::arrayValue);
@@ -102,7 +128,7 @@ void getRoot(Json::Value& json_element, GsfInfile *root, PA_Variable *Param3)
 					json_child_element["size"] = (int)size;
 
 					/* recursive call */
-					getRoot(json_child_element, node, Param3);
+					getRoot(json_child_element, node, Param3, depth + 1);
 					children.append(json_child_element);
 				}
 				else
@@ -231,38 +257,60 @@ void CFBF_PARSE_DATA(PA_PluginParameters params) {
 	{
 		Json::Value json = Json::Value(Json::objectValue);
 
-		if (gdf_already_registed) {
+		/* Everything that can throw (libgsf calls on attacker-influenced
+		 * input, jsoncpp, std::vector allocation in getRoot/addElement)
+		 * is wrapped locally so PA_UnlockHandle below always runs. Without
+		 * this, an exception here would unwind straight out of this
+		 * function via PluginMain's outer catch(...), skipping the unlock
+		 * call and leaving the handle permanently locked. */
+		try
+		{
+			if (gdf_already_registed) {
 
-			GsfInput *input = gsf_input_memory_new((const guint8 *)PA_LockHandle(h),
-				PA_GetHandleSize(h), false);
+				GsfInput *input = gsf_input_memory_new((const guint8 *)PA_LockHandle(h),
+					PA_GetHandleSize(h), false);
 
-			//            GType type = g_type_from_name("GsfInput");
+				//            GType type = g_type_from_name("GsfInput");
 
-			if (input)
-			{
-				input = gsf_input_uncompress(input);
-
-				GError *err = NULL;
-				GsfInfile *root = gsf_infile_msole_new(input, &err);
-
-				if (!root)
+				if (input)
 				{
-					json["error"] = (char *)err->message;
-				}
-				else
-				{
-					getRoot(json, root, &Param3);
+					GsfInput *uncompressed = gsf_input_uncompress(input);
+					/* Defensive: fall back to the original input if
+					 * gsf_input_uncompress ever returns NULL, rather than
+					 * losing the only reference to it and handing NULL
+					 * to gsf_infile_msole_new. */
+					if (uncompressed)
+					{
+						input = uncompressed;
+					}
 
-					g_object_unref(root);
+					GError *err = NULL;
+					GsfInfile *root = gsf_infile_msole_new(input, &err);
+
+					if (!root)
+					{
+						json["error"] = (char *)err->message;
+						g_error_free(err);
+					}
+					else
+					{
+						getRoot(json, root, &Param3, 0);
+
+						g_object_unref(root);
+					}
+					g_object_unref(input);
 				}
-				g_object_unref(input);
+
 			}
+			else {
 
+				/* plugin was reloaded; g_type_register_static does not work this way */
+
+			}
 		}
-		else {
-
-			/* plugin was reloaded; g_type_register_static does not work this way */
-
+		catch (...)
+		{
+			json["error"] = "internal error while parsing CFBF data";
 		}
 
 		json_set_text_param(json, Param2);

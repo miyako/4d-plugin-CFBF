@@ -27,7 +27,7 @@
 // --- CFBF
 void CFBF_PARSE_DATA(PA_PluginParameters params);
 
-void getRoot(Json::Value& json_element, GsfInfile *root, PA_Variable *Param3);
+void getRoot(Json::Value& json_element, GsfInfile *root, PA_Variable *Param3, int depth);
 void addElement(Json::Value& json_element, GsfInput *input, PA_Variable *Param3);
 
 /* hack to statically link glib */
